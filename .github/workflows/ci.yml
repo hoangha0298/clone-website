@@ -1,0 +1,79 @@
+name: CI
+
+# Builds and runs the app with the same docker compose file the deploy uses,
+# then checks it actually serves. Runs on GitHub-hosted runners, so it never
+# touches the self-hosted deploy machine.
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMPOSE: docker compose -f infrastructure/docker-compose.yml
+  BASE_URL: http://localhost:3000
+
+jobs:
+  compose:
+    name: Docker compose smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Compose reads ../.env and bind-mounts data/ and public/uploads/.
+      # JWT_SECRET and SEED_ADMIN_PASSWORD stay empty: the entrypoint generates them.
+      - name: Prepare env and mounted folders
+        run: |
+          cp .env.example .env
+          mkdir -p data public/uploads
+
+      - name: Build and start
+        run: $COMPOSE up -d --build
+
+      - name: Wait for /api/health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS "$BASE_URL/api/health"; then
+              echo
+              echo "Healthy after $((i * 2))s"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "App did not become healthy within 120s"
+          exit 1
+
+      - name: Check database and admin were created at start
+        run: |
+          test -s data/dev.db
+          test -s data/.generated-env
+          $COMPOSE logs web | grep -q "ensure-env"
+
+      - name: Smoke test pages
+        run: |
+          for path in / /admin/login; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL$path")
+            echo "$path -> $code"
+            [ "$code" = "200" ] || exit 1
+          done
+
+      - name: Load demo data and recheck
+        run: |
+          $COMPOSE exec -T web npm run db:seed:examples
+          curl -fsS -o /dev/null "$BASE_URL/"
+
+      - name: Show logs on failure
+        if: failure()
+        run: $COMPOSE logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: $COMPOSE down -v --remove-orphans
